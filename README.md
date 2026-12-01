@@ -2,10 +2,10 @@
 
 <h1>
   <img src="assets/octo_logo.png" alt="Octopus" height="54" align="absmiddle" />
-  &nbsp;Octopus: One Brain, Many Branches for Latent-KV Multi-Agent Reinforcement Learning
+  &nbsp;Octopus: One Brain, Many Branches
 </h1>
 
-<p><b>GPU-Resident Execution DAGs via Zero-Copy Forking and Hijack-Free Cross-Branch KV Mounting</b></p>
+<p><b>Learning Multi-Agent Collaboration through Shared KV Memory</b></p>
 
 <p>
   <b>Tianming Sha</b><sup>1</sup> &nbsp;·&nbsp;
@@ -30,53 +30,88 @@
 ---
 
 <p align="center">
-  <img src="assets/fig1_overview.png" alt="Octopus Overview: Flat Long Context vs. Context Virtualization over a GPU-Resident DAG" width="98%" />
+  <img src="assets/fig2_three_ways.png" alt="Three panels. (a) One window: the query, clues, dead ends and failed attempts pile up in one context until the window limit. (b) Several agents: a lead sends task text to three agents and gets summaries back, and no agent sees another agent's work. (c) Octopus: one model runs branches that hand off work (fork), forget dead ends (rewind) and consult each other (read) over one pool of KV pages." width="98%" />
 </p>
 
-**Octopus** is a co-designed serving runtime, GPU memory manager, and reinforcement learning (RL) framework that replaces flat, append-only agent transcripts with a **stateful, GPU-resident execution DAG**. Instead of cramming parallel hypotheses and dead-end detours into one linear context window—or relying on stateless client-side multi-agent harnesses that duplicate shared prefixes and hijack recurrent states—Octopus executes episodes over immutable radix KV cursors via five primitives (`fork`, `rewind`, `read_thread`, `wait`, and `done`) and trains policies end-to-end with **Prefix-Tree Packed `DAG-GRPO`**.
+A long task makes a model manage its working memory: what to hand off, what to forget, and what to look up. Today's agents make these decisions for the model. **Octopus** lets the model make them itself. It runs one model as a tree of branches over shared memory, with three memory operations the model calls as tools: `fork` hands work to a new branch, `rewind` forgets a dead end, and `read_thread` looks at another branch's work. Our training method, **`DAG-GRPO`**, rewards a whole tree only for a correct final answer.
 
 ---
 
 ## Key Highlights
 
-- **GPU-Resident Execution DAG (`89.6%` Live GPU KV Hit Rate):** Branches fork in $\mathcal{O}(1)$ zero copy with isolated `32K` context budgets and backtrack via exact hybrid recurrent checkpoint restoration—reusing **89.59%** of prompt tokens directly on GPU across `447,993` H200 prefill batches, cutting wire traffic by **98.3%** (`662.3 → 11.5 MB`), and accelerating `128K` prompt assembly by **249×** (`358.5 → 1.44 ms`).
-- **Hijack-Free Cross-Branch KV Mounting (`92.2%` Info Retention, `21×` Lower Hijacking):** To share findings across branches without overwriting recurrent working memory (`GDN` / `Mamba-2`), `read_thread` splices sibling KV pages in zero copy **exclusively into full-attention layers** under monotonic position offsets ($s(c'_B) = \max(p_B, e_A + 1)$) while recurrent layers skip mounted spans—retaining **92.2%** answer information and cutting off-task hijacking from **57.9%** to **2.7%** with **0 extra KV pages**.
-- **Differentiable Prefix-Tree Packed `DAG-GRPO` (`32×` Lower KL, `8.1×` Avg / `11.1×` Peak Token Scaling):** Deduplicates shared prefixes into a single packed token stream via prefix-deduplicating loss masks while keeping mounted KV edges live in the forward–backward graph, holding rollout–training divergence at $\mathrm{KL}(\pi_{\text{rollout}} \parallel \pi_\theta) = 4.45 \times 10^{-4}$ (vs. `0.0142` without mounts) and routing reader policy gradients directly into producer KV projections.
-- **Emergent Recursive Coordination & `4B` Frontier Dominance:** Trained on **Qwen3.5-4B** under **pure binary `0/1` outcome rewards** and **sparse BM25** (zero process shaping), Octopus undergoes a Step-15 phase transition into a sub-critical recursive hierarchy ($\mu < 1$) and lateral peer-to-peer KV mesh—reaching **49.6%** on **BrowseComp-Plus** (**+17.5 pts** over `143K` single-agent GRPO; **−21.7 pts** when test-time `fork` is disabled on the same weights) and **51.2%** on **OpenResearcher**, outperforming dense-retriever systems up to **250×** larger.
+- **Three operations on one shared memory.** The server keeps what the model has already computed in pages of memory on the GPU. This is the model's KV memory: the keys and values its attention layers store. A branch's context is a map to the pages it uses. A `fork`, a `rewind`, and a read only change which pages a branch points to. None of them writes a new page.
+- **Read another branch, keep your own task.** On hybrid models, which mix recurrent layers with attention layers, pasting another branch's work in as text makes more than half of the reader's next replies drop its own task and continue the other branch's. A read puts the other branch's keys and values into the reader's attention layers only. Its recurrent layers skip them.
+- **`DAG-GRPO`: learning when to use them.** For each question it samples several whole trees and rewards each one only for a correct final answer. Every token (a word piece) a tree generated is then scored by how that tree did against the others, whichever branch wrote it. Work that several branches share is counted once, work dropped by a rewind still gets credit, and the training signal also flows through reads.
+- **A trained 4B model reaches 48.3% on BrowseComp-Plus.** OpenAI o3 scores 49.3% with the same keyword search. A 27B model reaches 64.9% with no training.
+- **Training and the three operations only work together.** Given to the model before training, the operations leave it at 26.3%, next to 26.0% for ReAct, the same untrained model working in a single thread. Training alone is not enough either. Take the trained model, switch off `fork` at test time, and it falls from 48.3% to 30.2%.
 
 ---
 
 ## Main Results
 
-### 1. Parameter–Accuracy Frontier on BrowseComp-Plus (`830` Queries)
+We train on OpenResearcher questions and test on BrowseComp-Plus, a benchmark of 830 deep-search questions over a fixed set of documents, searched with BM25, a standard keyword search method. No training question appears in the test set.
+
+### 1. BrowseComp-Plus by Model Size
 
 <p align="center">
-  <img src="assets/fig_exp1_pareto.png" alt="BrowseComp-Plus Parameter vs. Accuracy Frontier" width="88%" />
+  <img src="assets/fig1_browsecomp_by_size.png" alt="Scatter plot of BrowseComp-Plus accuracy against model size. Octopus appears twice: at 4B, trained, and at 27B, not trained, joined by a dashed line. The other points are Single-Agent GRPO, published search agents, open models and closed models, with BM25 search (filled markers) or dense retrieval (hollow markers)." width="88%" />
 </p>
 
-| System / Policy | Params | Retriever & Tools | Explored / Crit. Path | Gold Doc Open | OpenResearcher Val | BrowseComp-Plus |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Single-Agent ReAct (`32K` Window) | `4B` | BM25 (`search+open`) | `32.6K` / `1,043` | `12.2%` | `40.0%` | `26.0%` |
-| Single-Agent GRPO (`143K` Flat Window) | `4B` | BM25 (`search+open`) | `40.8K` / `4,075` | `21.1%` | `43.2%` | `32.1%` |
-| Multi-Agent Fork (0-Shot Untrained) | `4B` | BM25 (`search+open`) | `33.2K` / `1,073` | `12.5%` | `41.6%` | `26.3%` |
-| CLM + SCR (In-Place Context Editing RL) | `9B` | BM25 (`search+open`) | Multi-edit (`≤32K`) | — | — | `42.5%` |
-| Tongyi-DeepResearch | `30B` | Dense (`Qwen3-Embed-8B`) | Flat Window | — | — | `44.5%` |
-| DeepSeek-R1 / Kimi-K2 | `671B` / `1T` | Dense (`Qwen3-Embed-8B`) | Flat Window | — | — | `16.4%` / `35.4%` |
-| GPT-4.1 / Claude 4 Opus | Proprietary | Dense (`Qwen3-Embed-8B`) | Flat Window | — | — | `36.4%` / `36.8%` |
-| **Octopus (`D_max = 1`, Parallel Team)** | **`4B`** | **BM25 (`search+open`)** | **`128.0K` / `6,421`** | **`34.8%`** | **`51.2%`** | **`42.6%` (+10.5)** |
-| **Octopus (`D_max = ∞`, Recursive DAG)** | **`4B`** | **BM25 (`search+open`)** | **`329.2K` / `9,919`** | **`43.3%`** | **`46.5%`** *(W≤1)* | **`49.6%` (+17.5)** |
+Qwen3.5-4B on the 830 questions of BrowseComp-Plus, with the same tools and grader in every row. Budget is the number of tokens a thread may add to its context. A thread is the starting line of work or any branch, and a branch also starts with its parent's context. For reference, OpenAI o3 and GPT-5 score 49.3% and 55.9% with BM25 search.
 
-### 2. Context Conversion Efficiency & Hijack-Free Cross-Branch KV Mounting
+| Agent | Trained | Budget | Accuracy |
+| :--- | :---: | :---: | :---: |
+| ReAct (one thread) | no | 32K | 26.0% |
+| The three operations, not trained | no | 32K per thread | 26.3% |
+| Single-Agent GRPO (one thread, same reward and recipe) | yes | 143K | 44.9% |
+| **Octopus** | yes | 32K per thread | **48.3%** |
+
+A larger model with no training: Qwen3.6-27B on BrowseComp-Plus, with the same search and grader as the 4B model. A short prompt describes the three operations and when each is useful, and each single agent has a strategy prompt of its own. The long-window agent and the seven runs spend about as much inference as Octopus. This comparison shows that a larger model can use Octopus without training. It does not isolate the effect of branching.
+
+| Agent (Qwen3.6-27B, not trained) | Accuracy |
+| :--- | :---: |
+| One thread, 32K window | 36.8% |
+| One thread, long window | 56.1% |
+| Seven 32K runs, the model picks one answer | 52.7% |
+| **Octopus** | **64.9%** |
+
+### 2. Reading Another Branch
 
 <p align="center">
-  <img src="assets/fig_exp2_efficiency.png" alt="Evidence Conversion Across Search Pipeline and Cross-Branch KV Sharing" width="96%" />
+  <img src="assets/fig3_read_two_ways.png" alt="Two layer stacks of a hybrid model. (a) Pasted as text: every layer processes the pasted text, the recurrent state follows the other task, and the next reply works on the other task. (b) Mounted into attention layers only: the other branch's KV pages reach the attention layers, the recurrent layers skip them, and the next reply stays on the reader's own task." width="96%" />
 </p>
 
-### 3. Multi-Agent Collective Scaling & Emergent Step-15 Phase Transition
+Six ways to let one branch read another, measured on Qwen3.5-4B at 366 reads taken from real runs. Information kept is measured against pasting the full text. Off task is the share of the reader's next replies that work on the other branch's task.
+
+| How the other branch is read | Extra memory | Information kept | Off task |
+| :--- | :---: | :---: | :---: |
+| Not read | 0 | 0.0% | 0.5% |
+| Pasted as text (as in AutoGen) | +100% | 100% | 57.9% |
+| Its memory inserted into every layer (as in CacheBlend) | +100% | 98.1% | 55.2% |
+| A copy of its memory, shifted to the reader's position (as in KVCOMM) | +100% | 91.7% | 7.1% |
+| Put into attention layers only, nothing moved | 0 | 86.1% | 2.5% |
+| **Put into attention layers only, and the reader carries on after what it read (Octopus)** | 0 | 92.2% | 2.7% |
+
+### 3. What the Model Learns
 
 <p align="center">
-  <img src="assets/fig_exp3_agent_scaling.png" alt="Collective Scaling, Test-Time Fork Ablation, and Emergent Division of Labor" width="96%" />
+  <img src="assets/fig5_learning_operations.png" alt="Three line charts of the share of training episodes over training steps 1 to 43, with a dashed line at step 15. (a) Handing off: episodes with a first-turn fork, and episodes with tree depth of at least 3. (b) Forgetting: rewinds in the root and rewinds in workers. (c) Consulting: episodes that read another branch." width="96%" />
 </p>
+
+No reward names an operation, and the model learns all three. The three operations take hold together around training step 15. By the end of training nearly every episode hands off work on its first turn, rewinds have moved from the starting thread to its branches, and most episodes consult another branch. An episode is one attempt at one question.
+
+We took the trained 4B model and removed or limited one operation at test time. Accuracy falls as fewer branches are allowed. Removing `fork` costs the most and removing `rewind` costs less. Removing `read_thread` changes accuracy by an amount that is within noise on this benchmark.
+
+| Trained 4B model at test time | Accuracy |
+| :--- | :---: |
+| All three operations, up to ten branches | 48.3% |
+| At most four branches | 42.7% |
+| At most two branches | 37.7% |
+| `fork` removed | 30.2% |
+| `rewind` removed | 42.3% |
+| `read_thread` removed | 46.3% |
+
+**Limits.** The paper tests one kind of task, deep search, and one family of hybrid models. A tree also does more work per question than a single thread. At equal cost, repeated runs of Single-Agent GRPO are ahead when Octopus is limited to 2, 4, or 6 branches, and level with it at 8 and 10.
 
 ---
 
@@ -209,7 +244,7 @@ OCTOPUS_SEARCH_URL=http://127.0.0.1:8000 \
 
 | Document | Scope |
 | :--- | :--- |
-| **[`paper/Octopus.pdf`](paper/Octopus.pdf)** | Full technical report (*Octopus: One Brain, Many Branches for Latent-KV Multi-Agent Reinforcement Learning*) |
+| **[`paper/Octopus.pdf`](paper/Octopus.pdf)** | Full technical report (*Octopus: One Brain, Many Branches—Learning Multi-Agent Collaboration through Shared KV Memory*) |
 | [`docs/cursor-protocol.md`](docs/cursor-protocol.md) | Server-resident cursor protocol, cross-family chat-template delta probing, SGLang/AReaL patches, and KV mounting |
 | [`docs/cross-branch-read.md`](docs/cross-branch-read.md) | `read_thread` runtime execution and differentiable prefix-tree packed + mounted-KV forward/backward pass |
 | [`docs/rl-plan-episodes.md`](docs/rl-plan-episodes.md) | Tree/DAG episode RL dataflow, outcome rewards ($R = 2y - 1$), fork/done protocol, and `rewind` credit |
@@ -228,10 +263,13 @@ OCTOPUS_SEARCH_URL=http://127.0.0.1:8000 \
 If you find Octopus useful in your research or agent systems, please cite our technical report:
 
 ```bibtex
-@article{sha2026octopus,
-  title   = {Octopus: One Brain, Many Branches for Latent-KV Multi-Agent Reinforcement Learning},
-  author  = {Sha, Tianming and Li, Junnan and Zhao, Siqi},
-  year    = {2026},
-  note    = {Technical Report}
+@techreport{sha2026octopus,
+  title       = {Octopus: One Brain, Many Branches---Learning Multi-Agent Collaboration through Shared KV Memory},
+  author      = {Sha, Tianming and Li, Junnan and Zhao, Siqi},
+  institution = {Stony Brook University and University of Wisconsin--Madison and University of Minnesota},
+  year        = {2026},
+  month       = nov,
+  url         = {https://shatianming5.github.io/octopus/},
+  pdf         = {https://shatianming5.github.io/octopus/assets/Octopus.pdf}
 }
 ```
