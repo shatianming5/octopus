@@ -25,6 +25,8 @@
   <a href="#quickstart"><img src="https://img.shields.io/badge/Runtime-SGLang%20%2B%20AReaL%20DAG--GRPO-2563eb?style=flat-square" alt="Runtime" /></a>
 </p>
 
+<img src="assets/octo_letters.gif" alt="The Octopus logo redrawn with symbols and the letters of fork, rewind and read. Its arms sway slowly." width="460" />
+
 </div>
 
 ---
